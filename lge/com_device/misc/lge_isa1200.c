@@ -64,10 +64,7 @@ struct lge_isa1200_context {
 	struct hrtimer timer;
 	struct work_struct work;
 	atomic_t vibe_level;
-	int enable;
-/*
 	struct mutex lock;
-*/
 };
 
 static struct workqueue_struct *local_workqueue;
@@ -143,6 +140,17 @@ static int lge_isa1200_hw_init(struct lge_isa1200_context *context)
 	return 0;
 }
 
+static void lge_isa1200_gate_off(struct lge_isa1200_context *context)
+{
+#ifndef CONFIG_PRE_INITIAL_CODE
+	/* The SoC HEN GPIO can stop the motor in timer context. Leave
+	 * sleeping GPIOs and pre-initialized boards on the I2C off path.
+	 */
+	if (!gpio_cansleep(context->pdata->gpio_hen))
+		gpio_set_value(context->pdata->gpio_hen, 0);
+#endif
+}
+
 static int lge_isa1200_hw_vib_on_off(struct lge_isa1200_context *context, bool on_off)
 {
 	struct i2c_client *client = context->client;
@@ -160,6 +168,10 @@ static int lge_isa1200_hw_vib_on_off(struct lge_isa1200_context *context, bool o
 		if (context->pdata->clock) context->pdata->clock(true, atomic_read(&(context->vibe_level)));
 #ifndef CONFIG_PRE_INITIAL_CODE
 		gpio_set_value_cansleep(context->pdata->gpio_hen, 1);
+		/* Allow the powered-down chip to wake before its first I2C
+		 * command. Otherwise HCTRL2 can be NACKed on a fast CPU.
+		 */
+		usleep_range(1000, 1500);
 		lge_isa1200_hw_init(context);
 #endif
 #if defined(CONFIG_MACH_LGE_325_BOARD_VZW) || defined(CONFIG_MACH_LGE_325_BOARD_LGU)
@@ -170,6 +182,7 @@ static int lge_isa1200_hw_vib_on_off(struct lge_isa1200_context *context, bool o
 		lge_isa1200_write_reg(client, LGE_ISA1200_HCTRL0, 0x10 + (on_off<<7));						/* [7]Haptic Drive Enable Mode */
 #endif
 	} else {
+		lge_isa1200_gate_off(context);
 #ifdef CONFIG_PRE_INITIAL_CODE
 		lge_isa1200_write_reg(client, LGE_ISA1200_HCTRL0, 0x10 + (on_off<<7));            /* [7]Haptic Drive Enable Mode */
 #else
@@ -196,7 +209,11 @@ static void lge_isa1200_vibrator_work_func(struct work_struct *work)
 
 	dev_dbg(context->dev.dev, "%s()\n", __func__);
 
-	lge_isa1200_hw_vib_on_off(context, context->enable);
+	/* Timer expiry only queues an off request. New requests drain this
+	 * work before touching the hardware, so a stale expiry cannot stop
+	 * a newly started vibration.
+	 */
+	lge_isa1200_hw_vib_on_off(context, false);
 }
 
 static enum hrtimer_restart lge_isa1200_vibrator_timer_func(struct hrtimer *timer)
@@ -205,7 +222,8 @@ static enum hrtimer_restart lge_isa1200_vibrator_timer_func(struct hrtimer *time
 
 	dev_dbg(context->dev.dev, "%s()\n", __func__);
 
-	context->enable = false;
+	/* Stop drive at the deadline; the worker only releases resources. */
+	lge_isa1200_gate_off(context);
 #if 0
 	schedule_work(&context->work);
 #else
@@ -231,38 +249,24 @@ static int lge_isa1200_vibrator_get_time(struct timed_output_dev *dev)
 static void lge_isa1200_vibrator_enable(struct timed_output_dev *dev, int value)
 {
 	struct lge_isa1200_context *context = container_of(dev, struct lge_isa1200_context, dev);
-/*
-	int ret;
-*/
 
-	//dev_info(dev->dev, "%s(%d)\n", __func__, value);
-/*
-	ret = mutex_lock_interruptible(&context->lock);
-	if (ret > 0) {
-		dev_err(dev->dev, "mutex_lock_interruptible is failed with cause=%d\n", ret);
-		return;
-	}
-*/
+	mutex_lock(&context->lock);
 	hrtimer_cancel(&context->timer);
 	cancel_work_sync(&context->work);
 
 	if (value > 0) {
 		if  (value > context->pdata->max_timeout) value = context->pdata->max_timeout;
 
+		/* Power/clock setup and I2C initialization can take longer than
+		 * a short haptic pulse. Complete them before starting its timer,
+		 * and before returning to the framework's waveform scheduler.
+		 */
+		lge_isa1200_hw_vib_on_off(context, true);
 		hrtimer_start(&context->timer, ktime_set(value / 1000, (value % 1000) * 1000000), HRTIMER_MODE_REL);
-
-		context->enable = true;
 	} else {
-		context->enable = false;
+		lge_isa1200_hw_vib_on_off(context, false);
 	}
-/*
 	mutex_unlock(&context->lock);
-*/
-#if 0
-	schedule_work(&context->work);
-#else
-	queue_work(local_workqueue,&context->work);
-#endif
 }
 
 static ssize_t lge_isa1200_vibrator_amp_show(struct device *dev, struct device_attribute *attr, char *buf)
@@ -437,9 +441,7 @@ static int __devinit lge_isa1200_probe(struct i2c_client *client,
 	i2c_set_clientdata(client, context);
 
 	/* init basic things : mutex, work, timer */
-/*
 	mutex_init(&context->lock);
-*/
 	INIT_WORK(&context->work, lge_isa1200_vibrator_work_func);
 
 	hrtimer_init(&context->timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
@@ -548,6 +550,7 @@ static int lge_isa1200_suspend(struct i2c_client *client, pm_message_t mesg)
 {
 	struct lge_isa1200_context *context = i2c_get_clientdata(client);
 
+	mutex_lock(&context->lock);
 	hrtimer_cancel(&context->timer);
 	cancel_work_sync(&context->work);
 
@@ -556,6 +559,7 @@ static int lge_isa1200_suspend(struct i2c_client *client, pm_message_t mesg)
 #ifdef CONFIG_PRE_INITIAL_CODE
 	gpio_set_value_cansleep(context->pdata->gpio_hen, 0);
 #endif
+	mutex_unlock(&context->lock);
 	return 0;
 }
 
@@ -594,7 +598,11 @@ static int __init lge_isa1200_init(void)
 {
 	pr_debug("%s", __func__);
 
-	local_workqueue = create_workqueue("lge_isa1200") ;
+	/* I2C cannot run in the timer interrupt. Use a high-priority worker
+	 * for expiry so ordinary CPU load does not stretch short pulses.
+	 */
+	local_workqueue = alloc_workqueue("lge_isa1200",
+					 WQ_HIGHPRI | WQ_MEM_RECLAIM, 1);
 	if(!local_workqueue)
 		return -ENOMEM;
 	return i2c_add_driver(&lge_isa1200_driver);
@@ -617,4 +625,3 @@ module_exit(lge_isa1200_exit);
 MODULE_AUTHOR("Yoon Gi Souk <gisouk.yoon@lge.com>");
 MODULE_DESCRIPTION("LGE ISA1200 driver");
 MODULE_LICENSE("GPL");
-
