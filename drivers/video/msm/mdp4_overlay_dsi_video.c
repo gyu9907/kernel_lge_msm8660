@@ -625,7 +625,15 @@ int mdp4_dsi_video_on(struct platform_device *pdev)
 	if (mfd->mdp_rev == MDP_REV_41) {
 		pipe->output_width = fbi->var.xres;
 		pipe->output_height = fbi->var.yres;
-
+		pipe->src_format = mfd->fb_imgType;
+		mdp4_overlay_format2pipe(pipe);
+		pipe->op_mode = 0;
+		pipe->flags = 0;
+		pipe->dst_x = pipe->dst_y = 0;
+		pipe->alpha = 255;
+		pipe->blend_op = BLEND_OP_OPAQUE;
+		pipe->is_fg = 0;
+		pipe->transp = MDP_TRANSP_NOP;
 	}
 	pipe->src_height = fbi->var.yres;
 	pipe->src_width = fbi->var.xres;
