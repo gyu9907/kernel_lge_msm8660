@@ -621,6 +621,12 @@ int mdp4_dsi_video_on(struct platform_device *pdev)
 		mipi_dsi_controller_cfg(0);
 	}
 
+	/* Resume restores the framebuffer before HWC submits fresh plane state. */
+	if (mfd->mdp_rev == MDP_REV_41) {
+		pipe->output_width = fbi->var.xres;
+		pipe->output_height = fbi->var.yres;
+
+	}
 	pipe->src_height = fbi->var.yres;
 	pipe->src_width = fbi->var.xres;
 	pipe->src_h = fbi->var.yres;
@@ -864,6 +870,8 @@ void mdp4_dsi_video_3d_sbys(struct msm_fb_data_type *mfd,
 
 	pipe = vctrl->base_pipe;
 	pipe->is_3d = r3d->is_3d;
+	/* The legacy 3D setup owns its output dimensions. */
+	pipe->output_width = pipe->output_height = 0;
 	pipe->src_height_3d = r3d->height;
 	pipe->src_width_3d = r3d->width;
 

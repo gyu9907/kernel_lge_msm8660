@@ -626,14 +626,16 @@ void mdp4_overlay_dmap_xy(struct mdp4_overlay_pipe *pipe)
 		MDP_OUTP(MDP_BASE + 0x9000c, pipe->srcp0_ystride);
 		ctrl->dmap_cfg[3] = pipe->srcp0_ystride;
 	}
-	/* dma_p source */
-	MDP_OUTP(MDP_BASE + 0x90004,
-			(pipe->src_height << 16 | pipe->src_width));
-	ctrl->dmap_cfg[1] = (pipe->src_height << 16 | pipe->src_width);
+	/* The DSI scanout stays panel-sized when the base source is cropped. */
+	ctrl->dmap_cfg[1] = pipe->output_width && !pipe->dma_blt_addr ?
+		(pipe->output_height << 16 | pipe->output_width) :
+		(pipe->src_height << 16 | pipe->src_width);
+	MDP_OUTP(MDP_BASE + 0x90004, ctrl->dmap_cfg[1]);
 
 	/* dma_p dest */
-	MDP_OUTP(MDP_BASE + 0x90010, (pipe->dst_y << 16 | pipe->dst_x));
-	ctrl->dmap_cfg[4] = (pipe->dst_y << 16 | pipe->dst_x);
+	ctrl->dmap_cfg[4] = pipe->output_width && !pipe->dma_blt_addr ? 0 :
+		(pipe->dst_y << 16 | pipe->dst_x);
+	MDP_OUTP(MDP_BASE + 0x90010, ctrl->dmap_cfg[4]);
 
 	if (!in_interrupt())
 		mdp_pipe_ctrl(MDP_CMD_BLOCK, MDP_BLOCK_POWER_OFF, FALSE);
@@ -1662,10 +1664,10 @@ void mdp4_overlayproc_cfg(struct mdp4_overlay_pipe *pipe)
 			}
 		}
 	} else {
-		data = pipe->src_height;
-		data <<= 16;
-		data |= pipe->src_width;
-		outpdw(overlay_base + 0x0008, data); /* ROI, height + width */
+		data = pipe->output_width ?
+			(pipe->output_height << 16 | pipe->output_width) :
+			(pipe->src_height << 16 | pipe->src_width);
+		outpdw(overlay_base + 0x0008, data); /* scanout ROI */
 		outpdw(overlay_base + 0x000c, pipe->srcp0_addr);
 		outpdw(overlay_base + 0x0010, pipe->srcp0_ystride);
 		outpdw(overlay_base + 0x0004, 0x01); /* directout */
