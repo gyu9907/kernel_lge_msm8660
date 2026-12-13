@@ -621,7 +621,10 @@ void dhd_set_packet_filter(dhd_pub_t *dhd)
 	int i;
 
 	DHD_TRACE(("%s: enter\n", __FUNCTION__));
-	if (dhd_pkt_filter_enable) {
+	/* The _p2p firmware can also run as a station. Use the resolved
+	 * capabilities and keep the module setting across firmware reloads.
+	 */
+	if (dhd_pkt_filter_enable && dhd_support_sta_mode(dhd)) {
 		for (i = 0; i < dhd->pktfilter_count; i++) {
 			dhd_pktfilter_offload_set(dhd, dhd->pktfilter[i]);
 		}
@@ -637,9 +640,8 @@ void dhd_enable_packet_filter(int value, dhd_pub_t *dhd)
 	DHD_TRACE(("%s: enter, value = %d\n", __FUNCTION__, value));
 	/* 1 - Enable packet filter, only allow unicast packet to send up */
 	/* 0 - Disable packet filter */
-	if (dhd_pkt_filter_enable && (!value ||
-	    (dhd_support_sta_mode(dhd) && !dhd->dhcp_in_progress)))
-	    {
+	if (dhd_pkt_filter_enable && dhd_support_sta_mode(dhd) &&
+	    (!value || !dhd->dhcp_in_progress)) {
 		for (i = 0; i < dhd->pktfilter_count; i++) {
 #ifdef PASS_ARP_PACKET
 			if (value && (i == dhd->pktfilter_count -1) &&
@@ -3986,9 +3988,6 @@ dhd_preinit_ioctls(dhd_pub_t *dhd)
 #if defined(ARP_OFFLOAD_SUPPORT)
 			arpoe = 0;
 #endif
-#ifdef PKT_FILTER_SUPPORT
-			dhd_pkt_filter_enable = FALSE;
-#endif
 #ifdef SET_RANDOM_MAC_SOFTAP
 		srandom32((uint)jiffies);
 		rand_mac = random32();
@@ -4022,9 +4021,6 @@ dhd_preinit_ioctls(dhd_pub_t *dhd)
 			(op_mode == DHD_FLAG_P2P_MODE)) {
 #if defined(ARP_OFFLOAD_SUPPORT)
 			arpoe = 0;
-#endif
-#ifdef PKT_FILTER_SUPPORT
-			dhd_pkt_filter_enable = FALSE;
 #endif
 			dhd->op_mode = DHD_FLAG_P2P_MODE;
 		}
