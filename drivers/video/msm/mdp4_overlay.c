@@ -626,14 +626,16 @@ void mdp4_overlay_dmap_xy(struct mdp4_overlay_pipe *pipe)
 		MDP_OUTP(MDP_BASE + 0x9000c, pipe->srcp0_ystride);
 		ctrl->dmap_cfg[3] = pipe->srcp0_ystride;
 	}
-	/* dma_p source */
-	MDP_OUTP(MDP_BASE + 0x90004,
-			(pipe->src_height << 16 | pipe->src_width));
-	ctrl->dmap_cfg[1] = (pipe->src_height << 16 | pipe->src_width);
+	/* The DSI scanout stays panel-sized when the base source is cropped. */
+	ctrl->dmap_cfg[1] = pipe->output_width && !pipe->dma_blt_addr ?
+		(pipe->output_height << 16 | pipe->output_width) :
+		(pipe->src_height << 16 | pipe->src_width);
+	MDP_OUTP(MDP_BASE + 0x90004, ctrl->dmap_cfg[1]);
 
 	/* dma_p dest */
-	MDP_OUTP(MDP_BASE + 0x90010, (pipe->dst_y << 16 | pipe->dst_x));
-	ctrl->dmap_cfg[4] = (pipe->dst_y << 16 | pipe->dst_x);
+	ctrl->dmap_cfg[4] = pipe->output_width && !pipe->dma_blt_addr ? 0 :
+		(pipe->dst_y << 16 | pipe->dst_x);
+	MDP_OUTP(MDP_BASE + 0x90010, ctrl->dmap_cfg[4]);
 
 	if (!in_interrupt())
 		mdp_pipe_ctrl(MDP_CMD_BLOCK, MDP_BLOCK_POWER_OFF, FALSE);
@@ -1662,10 +1664,10 @@ void mdp4_overlayproc_cfg(struct mdp4_overlay_pipe *pipe)
 			}
 		}
 	} else {
-		data = pipe->src_height;
-		data <<= 16;
-		data |= pipe->src_width;
-		outpdw(overlay_base + 0x0008, data); /* ROI, height + width */
+		data = pipe->output_width ?
+			(pipe->output_height << 16 | pipe->output_width) :
+			(pipe->src_height << 16 | pipe->src_width);
+		outpdw(overlay_base + 0x0008, data); /* scanout ROI */
 		outpdw(overlay_base + 0x000c, pipe->srcp0_addr);
 		outpdw(overlay_base + 0x0010, pipe->srcp0_ystride);
 		outpdw(overlay_base + 0x0004, 0x01); /* directout */
@@ -2479,6 +2481,21 @@ void mdp4_overlay_pipe_free(struct mdp4_overlay_pipe *pipe, int all)
 
 static int mdp4_calc_pipe_mdp_clk(struct msm_fb_data_type *mfd, struct mdp4_overlay_pipe *pipe);
 
+/* Only the already-owned primary base is configurable. Never allocate or
+ * move a normal overlay into this stage, and never emulate MDP4.2 borderfill. */
+static int mdp4_base_config_supported(struct msm_fb_data_type *mfd,
+		struct mdp4_overlay_pipe *pipe)
+{
+	return mfd && pipe && mfd->mdp_rev == MDP_REV_41 &&
+		mfd->panel_info.type == MIPI_VIDEO_PANEL && mfd->index == 0 &&
+		pipe->mixer_num == MDP4_MIXER0 &&
+		pipe->mixer_stage == MDP4_MIXER_STAGE_BASE &&
+		pipe->pipe_type == OVERLAY_TYPE_RGB &&
+		pipe->output_width && pipe->output_height &&
+		!pipe->ov_blt_addr && !pipe->dma_blt_addr && !pipe->is_3d;
+}
+
+
 static int mdp4_overlay_req2pipe(struct mdp_overlay *req, int mixer,
 			struct mdp4_overlay_pipe **ppipe,
 			struct msm_fb_data_type *mfd)
@@ -2502,7 +2519,25 @@ static int mdp4_overlay_req2pipe(struct mdp_overlay *req, int mixer,
 		return -ERANGE;
 	}
 
-	if (req->z_order < 0 || req->z_order > 3) {
+	pipe = mdp4_overlay_ndx2pipe(req->id);
+	if (req->z_order == (u32)-1) {
+		/* A base has no blend stage beneath it. Only opaque RGB sources
+		 * are valid; VG downscaling and pixel-alpha remain separate limits. */
+		if (!mdp4_base_config_supported(mfd, pipe) ||
+		    mdp4_overlay_format2type(req->src.format) != OVERLAY_TYPE_RGB ||
+		    req->alpha != 255 || req->blend_op != BLEND_OP_OPAQUE ||
+		    req->transp_mask != MDP_TRANSP_NOP ||
+		    req->src.width > 0x7ff || req->src.height > 0x7ff ||
+		    req->dst_rect.x || req->dst_rect.y ||
+		    req->dst_rect.w != pipe->output_width ||
+		    req->dst_rect.h != pipe->output_height ||
+		    (req->flags & ~(MDP_BACKEND_COMPOSITION | MDP_DITHER |
+			MDP_FLIP_LR | MDP_FLIP_UD)))
+			return -EINVAL;
+	} else if (mdp4_base_config_supported(mfd, pipe)) {
+		/* Retain controller ownership even for malformed SET requests. */
+		return -EINVAL;
+	} else if (req->z_order > 3) {
 		pr_err("%s: z_order=%d out of range!\n", __func__,
 				req->z_order);
 		mdp4_stat.err_zorder++;
@@ -3333,6 +3368,11 @@ int mdp4_overlay_get(struct fb_info *info, struct mdp_overlay *req)
 		return -ENODEV;
 
 	*req = pipe->req_data;
+	if (mdp4_base_config_supported(info->par, pipe)) {
+		req->id = pipe->pipe_ndx;
+		req->z_order = (u32)-1;
+		req->flags |= MDP_BASE_LAYER_CONFIG_SUPPORTED;
+	}
 
 	if (mdp4_overlay_borderfill_supported())
 		req->flags |= MDP_BORDERFILL_SUPPORTED;
@@ -3368,11 +3408,14 @@ int mdp4_overlay_set(struct fb_info *info, struct mdp_overlay *req)
 	/* Reject video that needs BLT before allocating or changing a live pipe.
 	 * As in pyramid's a3540e3cded, HWC can then use GPU composition without
 	 * exposing a partially updated pipe or switching the MDP into BLT mode.
+	 * Apply the same preflight to configurable base SETs before touching the
+	 * controller-owned pipe; a failed request must preserve its geometry.
 	 */
 	if (mfd->mdp_rev == MDP_REV_41 &&
 	    mfd->panel_info.type == MIPI_VIDEO_PANEL &&
 	    mixer == MDP4_MIXER0 &&
-	    mdp4_overlay_format2type(req->src.format) == OVERLAY_TYPE_VIDEO) {
+	    (mdp4_overlay_format2type(req->src.format) == OVERLAY_TYPE_VIDEO ||
+	     req->z_order == (u32)-1)) {
 		struct mdp4_overlay_pipe *probe;
 		u32 required_clk;
 
@@ -3499,6 +3542,11 @@ int mdp4_overlay_unset(struct fb_info *info, int ndx)
 	if (pipe == NULL) {
 		mutex_unlock(&mfd->dma->ov_mutex);
 		return -ENODEV;
+	}
+
+	if (mdp4_base_config_supported(mfd, pipe)) {
+		mutex_unlock(&mfd->dma->ov_mutex);
+		return -EPERM;
 	}
 
 	if (pipe->pipe_type == OVERLAY_TYPE_BF) {
