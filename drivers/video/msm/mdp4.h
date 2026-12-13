@@ -286,6 +286,9 @@ struct mdp4_overlay_pipe {
 	uint32 mixer_num;		/* which mixer used */
 	uint32 mixer_stage;		/* which stage of mixer used */
 	uint32 src_format;
+	/* Scanout dimensions are independent of the base plane's source ROI. */
+	uint32 output_width;
+	uint32 output_height;
 	uint32 src_width;	/* source img width */
 	uint32 src_height;	/* source img height */
 	uint32 prev_src_width;	/* source img width */

@@ -158,6 +158,9 @@ enum {
 #define MDP_SOURCE_ROTATED_90		0x00100000
 #define MDP_OVERLAY_PP_CFG_EN		0x00080000
 #define MDP_BACKEND_COMPOSITION		0x00040000
+/* GET capability: SET the existing primary RGB base with z_order == -1.
+ * Does not advertise hardware borderfill or an extra physical pipe. */
+#define MDP_BASE_LAYER_CONFIG_SUPPORTED 0x00004000
 #define MDP_BORDERFILL_SUPPORTED	0x00010000
 #define MDP_SECURE_OVERLAY_SESSION      0x00008000
 #define MDP_MEMORY_ID_TYPE_FB		0x00001000
