@@ -1493,7 +1493,11 @@ static size_t ion_debug_heap_total(struct ion_client *client,
 	size_t size = 0;
 	struct rb_node *n;
 
-	mutex_lock(&client->lock);
+	/* Buffer release can take dev->lock while holding client->lock.
+	 * Omit busy clients from this snapshot instead of waiting here.
+	 */
+	if (!mutex_trylock(&client->lock))
+		return 0;
 	for (n = rb_first(&client->handles); n; n = rb_next(n)) {
 		struct ion_handle *handle = rb_entry(n,
 						     struct ion_handle,
@@ -1573,8 +1577,11 @@ const char *ion_debug_locate_owner(const struct ion_device *dev,
 			  j = rb_next(j)) {
 		struct ion_client *client = rb_entry(j, struct ion_client,
 						     node);
+		if (!mutex_trylock(&client->lock))
+			continue;
 		if (ion_debug_find_buffer_owner(client, buffer))
 			client_name = client->name;
+		mutex_unlock(&client->lock);
 	}
 	return client_name;
 }
