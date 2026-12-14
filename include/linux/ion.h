@@ -220,6 +220,8 @@ struct ion_cp_heap_pdata {
 	int (*request_region)(void *);
 	int (*release_region)(void *);
 	void *(*setup_region)(void);
+	/* Synchronously withdraw a loan before allocation or protection. */
+	void (*set_idle)(unsigned long base, unsigned long size, bool idle);
 };
 
 /**

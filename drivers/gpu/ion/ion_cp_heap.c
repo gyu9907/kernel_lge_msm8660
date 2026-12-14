@@ -99,6 +99,7 @@ struct ion_cp_heap {
 	int iommu_2x_map_domain;
 	unsigned int has_outer_cache;
 	atomic_t protect_cnt;
+	void (*set_idle)(unsigned long base, unsigned long size, bool idle);
 };
 
 enum {
@@ -124,6 +125,14 @@ static unsigned long ion_cp_get_total_kmap_count(
 	return cp_heap->kmap_cached_count + cp_heap->kmap_uncached_count;
 }
 
+/* Called with the heap mutex held or during creation/destruction. */
+static void ion_cp_set_idle(struct ion_cp_heap *cp, bool idle)
+{
+	if (cp->set_idle && !cp->allocated_bytes &&
+	    cp->heap_protected == HEAP_NOT_PROTECTED)
+		cp->set_idle(cp->base, cp->total_size, idle);
+}
+
 /**
  * Protects memory if heap is unsecured heap. Also ensures that we are in
  * the correct FMEM state if this heap is a reusable heap.
@@ -143,6 +152,7 @@ static int ion_cp_protect(struct ion_heap *heap, int version, void *data)
 				goto out;
 		}
 
+		ion_cp_set_idle(cp_heap, false);
 		ret_value = ion_cp_protect_mem(cp_heap->secure_base,
 				cp_heap->secure_size, cp_heap->permission_type,
 				version, data);
@@ -156,6 +166,7 @@ static int ion_cp_protect(struct ion_heap *heap, int version, void *data)
 						__func__);
 			}
 			atomic_dec(&cp_heap->protect_cnt);
+			ion_cp_set_idle(cp_heap, true);
 		} else {
 			cp_heap->heap_protected = HEAP_PROTECTED;
 			pr_debug("Protected heap %s @ 0x%lx\n",
@@ -188,6 +199,7 @@ static void ion_cp_unprotect(struct ion_heap *heap, int version, void *data)
 				"error code: %d\n", heap->name, error_code);
 		} else  {
 			cp_heap->heap_protected = HEAP_NOT_PROTECTED;
+			ion_cp_set_idle(cp_heap, true);
 			pr_debug("Un-protected heap %s @ 0x%x\n", heap->name,
 				(unsigned int) cp_heap->base);
 
@@ -243,6 +255,7 @@ ion_phys_addr_t ion_cp_allocate(struct ion_heap *heap,
 		}
 	}
 
+	ion_cp_set_idle(cp_heap, false);
 	cp_heap->allocated_bytes += size;
 	mutex_unlock(&cp_heap->lock);
 
@@ -252,6 +265,7 @@ ion_phys_addr_t ion_cp_allocate(struct ion_heap *heap,
 	if (!offset) {
 		mutex_lock(&cp_heap->lock);
 		cp_heap->allocated_bytes -= size;
+		ion_cp_set_idle(cp_heap, true);
 		if ((cp_heap->total_size -
 		     cp_heap->allocated_bytes) >= size)
 			pr_debug("%s: heap %s has enough memory (%lx) but"
@@ -336,6 +350,7 @@ void ion_cp_free(struct ion_heap *heap, ion_phys_addr_t addr,
 			cp_heap->iommu_iova[i] = 0;
 			cp_heap->iommu_partition[i] = 0;
 		}
+		ion_cp_set_idle(cp_heap, true);
 	}
 	mutex_unlock(&cp_heap->lock);
 }
@@ -998,6 +1013,7 @@ struct ion_heap *ion_cp_heap_create(struct ion_platform_heap *heap_data)
 	if (heap_data->extra_data) {
 		struct ion_cp_heap_pdata *extra_data =
 				heap_data->extra_data;
+		cp_heap->set_idle = extra_data->set_idle;
 		cp_heap->reusable = extra_data->reusable;
 		cp_heap->reserved_vrange = extra_data->virt_addr;
 		cp_heap->permission_type = extra_data->permission_type;
@@ -1018,6 +1034,7 @@ struct ion_heap *ion_cp_heap_create(struct ion_platform_heap *heap_data)
 
 	}
 
+	ion_cp_set_idle(cp_heap, true);
 	return &cp_heap->heap;
 
 destroy_pool:
@@ -1034,6 +1051,7 @@ void ion_cp_heap_destroy(struct ion_heap *heap)
 	struct ion_cp_heap *cp_heap =
 	     container_of(heap, struct  ion_cp_heap, heap);
 
+	ion_cp_set_idle(cp_heap, false);
 	gen_pool_destroy(cp_heap->pool);
 	kfree(cp_heap);
 	cp_heap = NULL;
