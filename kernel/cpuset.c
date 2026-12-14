@@ -96,6 +96,11 @@ struct cpuset {
 	nodemask_t mems_allowed;	/* Memory Nodes allowed to tasks */
 
 	struct cpuset *parent;		/* my parent */
+#ifdef CONFIG_CPUSET_CFS_SHARES
+	struct task_group *fair_group;
+	unsigned long shares;
+	bool follow_root;
+#endif
 
 	struct fmeter fmeter;		/* memory_pressure filter */
 
@@ -108,6 +113,14 @@ struct cpuset {
 	/* used for walking a cpuset hierarchy */
 	struct list_head stack_list;
 };
+
+#ifdef CONFIG_CPUSET_CFS_SHARES
+/* The scheduler pins the CSS across a move with the task's rq lock. */
+struct task_group *cpuset_fair_group(struct cgroup_subsys_state *css)
+{
+	return container_of(css, struct cpuset, css)->fair_group;
+}
+#endif
 
 /* Retrieve the cpuset for a cgroup */
 static inline struct cpuset *cgroup_cs(struct cgroup *cont)
@@ -891,6 +904,11 @@ static int update_cpumask(struct cpuset *cs, struct cpuset *trialcs,
 	if (retval < 0)
 		return retval;
 
+#ifdef CONFIG_CPUSET_CFS_SHARES
+	/* Android copies the root mask to its placement groups at boot. */
+	cs->follow_root = cs->parent == &top_cpuset &&
+			  cpumask_equal(trialcs->cpus_allowed, top_cpuset.cpus_allowed);
+#endif
 	/* Nothing to do if the cpus didn't change */
 	if (cpumask_equal(cs->cpus_allowed, trialcs->cpus_allowed))
 		return 0;
@@ -1400,6 +1418,10 @@ static int cpuset_can_attach(struct cgroup *cgrp, struct cgroup_taskset *tset)
 	/* prepare for attach */
 	if (cs == &top_cpuset)
 		cpumask_copy(cpus_attach, cpu_possible_mask);
+#ifdef CONFIG_CPUSET_CFS_SHARES
+	else if (cs->follow_root && !is_cpu_exclusive(cs))
+		cpumask_copy(cpus_attach, cpu_possible_mask);
+#endif
 	else
 		guarantee_online_cpus(cs, cpus_attach);
 
@@ -1426,6 +1448,11 @@ static void cpuset_attach(struct cgroup *cgrp, struct cgroup_taskset *tset)
 
 		cpuset_change_task_nodemask(task, &cpuset_attach_nodemask_to);
 		cpuset_update_task_spread_flag(cs, task);
+#ifdef CONFIG_CPUSET_CFS_SHARES
+		if (cs->fair_group ||
+		    cgroup_cs(cgroup_taskset_cur_cgroup(tset))->fair_group)
+			sched_move_task(task);
+#endif
 	}
 
 	/*
@@ -1685,7 +1712,61 @@ static s64 cpuset_read_s64(struct cgroup *cont, struct cftype *cft)
  * for the common functions, 'private' gives the type of file
  */
 
+#ifdef CONFIG_CPUSET_CFS_SHARES
+/*
+ * Provision before the first attach. Membership then follows the normal
+ * cpuset attach/fork/exit paths, with no userspace polling or RT budget.
+ */
+static int cpuset_write_shares(struct cgroup *cgrp, struct cftype *cft, u64 val)
+{
+	struct cpuset *cs;
+	struct task_group *tg;
+	int ret = -EINVAL;
+
+	if (val < 2 || val > 262144)
+		return -EINVAL;
+	if (!cgroup_lock_live_group(cgrp))
+		return -ENODEV;
+	cs = cgroup_cs(cgrp);
+	if (cs->parent != &top_cpuset)
+		goto out;
+	tg = cs->fair_group;
+	if (!tg) {
+		ret = -EBUSY;
+		if (cgroup_task_count(cgrp))
+			goto out;
+		tg = sched_create_group(&root_task_group);
+		if (IS_ERR(tg)) {
+			ret = PTR_ERR(tg);
+			goto out;
+		}
+	}
+	ret = sched_group_set_shares(tg, scale_load((unsigned long)val));
+	if (!ret) {
+		cs->fair_group = tg;
+		cs->shares = val;
+	} else if (!cs->fair_group) {
+		sched_destroy_group(tg);
+	}
+out:
+	cgroup_unlock();
+	return ret;
+}
+
+static u64 cpuset_read_shares(struct cgroup *cgrp, struct cftype *cft)
+{
+	return cgroup_cs(cgrp)->shares;
+}
+#endif
+
 static struct cftype files[] = {
+#ifdef CONFIG_CPUSET_CFS_SHARES
+	{
+		.name = "sched_shares",
+		.read_u64 = cpuset_read_shares,
+		.write_u64 = cpuset_write_shares,
+	},
+#endif
 	{
 		.name = "cpus",
 		.read = cpuset_common_file_read,
@@ -1847,6 +1928,11 @@ static struct cgroup_subsys_state *cpuset_create(struct cgroup *cont)
 		return ERR_PTR(-ENOMEM);
 	}
 
+#ifdef CONFIG_CPUSET_CFS_SHARES
+	cs->fair_group = NULL;
+	cs->shares = 0;
+	cs->follow_root = false;
+#endif
 	cs->flags = 0;
 	if (is_spread_page(parent))
 		set_bit(CS_SPREAD_PAGE, &cs->flags);
@@ -1876,15 +1962,33 @@ static void cpuset_destroy(struct cgroup *cont)
 	if (is_sched_load_balance(cs))
 		update_flag(CS_SCHED_LOAD_BALANCE, cs, 0);
 
+#ifdef CONFIG_CPUSET_CFS_SHARES
+	if (cs->fair_group)
+		sched_destroy_group(cs->fair_group);
+#endif
 	number_of_cpusets--;
 	free_cpumask_var(cs->cpus_allowed);
 	kfree(cs);
 }
 
+#ifdef CONFIG_CPUSET_CFS_SHARES
+/*
+ * cgroup.c invokes this only for cross-UID moves. The normal cpuset
+ * validation, including security_task_setscheduler(), still applies.
+ */
+static int cpuset_allow_attach(struct cgroup *cgrp, struct cgroup_taskset *tset)
+{
+	return capable(CAP_SYS_NICE) ? 0 : -EACCES;
+}
+#endif
+
 struct cgroup_subsys cpuset_subsys = {
 	.name = "cpuset",
 	.create = cpuset_create,
 	.destroy = cpuset_destroy,
+#ifdef CONFIG_CPUSET_CFS_SHARES
+	.allow_attach = cpuset_allow_attach,
+#endif
 	.can_attach = cpuset_can_attach,
 	.attach = cpuset_attach,
 	.populate = cpuset_populate,
@@ -2080,6 +2184,19 @@ void cpuset_update_active_cpus(void)
 	cgroup_lock();
 	mutex_lock(&callback_mutex);
 	cpumask_copy(top_cpuset.cpus_allowed, cpu_active_mask);
+#ifdef CONFIG_CPUSET_CFS_SHARES
+	/* mpdecision repeatedly removes and restores the second CPU. */
+	{
+		struct cgroup *child;
+
+		list_for_each_entry(child, &top_cpuset.css.cgroup->children, sibling) {
+			struct cpuset *cs = cgroup_cs(child);
+
+			if (cs->follow_root && !is_cpu_exclusive(cs))
+				cpumask_copy(cs->cpus_allowed, cpu_active_mask);
+		}
+	}
+#endif
 	mutex_unlock(&callback_mutex);
 	scan_for_empty_cpusets(&top_cpuset);
 	ndoms = generate_sched_domains(&doms, &attr);

@@ -554,6 +554,27 @@ static inline struct task_group *task_group(struct task_struct *p)
 	return autogroup_task_group(p, tg);
 }
 
+#ifdef CONFIG_CPUSET_CFS_SHARES
+extern struct task_group *cpuset_fair_group(struct cgroup_subsys_state *css);
+
+static inline struct task_group *cpuset_task_group(struct task_struct *p, struct task_group *tg)
+{
+	struct cgroup_subsys_state *css;
+	struct task_group *group;
+
+	/* Explicit CPU controller assignments always take precedence. */
+	if (tg != &root_task_group)
+		return tg;
+	css = task_subsys_state_check(p, cpuset_subsys_id,
+			lockdep_is_held(&p->pi_lock) ||
+			lockdep_is_held(&task_rq(p)->lock));
+	group = cpuset_fair_group(css);
+	return group ? group : tg;
+}
+#else
+#define cpuset_task_group(p, tg) (tg)
+#endif
+
 /* Change a task's cfs_rq and parent entity if it moves across CPUs/groups */
 static inline void set_task_rq(struct task_struct *p, unsigned int cpu)
 {
@@ -561,14 +582,15 @@ static inline void set_task_rq(struct task_struct *p, unsigned int cpu)
 	struct task_group *tg = task_group(p);
 #endif
 
-#ifdef CONFIG_FAIR_GROUP_SCHED
-	p->se.cfs_rq = tg->cfs_rq[cpu];
-	p->se.parent = tg->se[cpu];
-#endif
-
 #ifdef CONFIG_RT_GROUP_SCHED
 	p->rt.rt_rq  = tg->rt_rq[cpu];
 	p->rt.parent = tg->rt_se[cpu];
+#endif
+
+#ifdef CONFIG_FAIR_GROUP_SCHED
+	tg = cpuset_task_group(p, tg);
+	p->se.cfs_rq = tg->cfs_rq[cpu];
+	p->se.parent = tg->se[cpu];
 #endif
 }
 
@@ -581,6 +603,15 @@ static inline struct task_group *task_group(struct task_struct *p)
 }
 
 #endif /* CONFIG_CGROUP_SCHED */
+
+static inline struct task_group *fair_task_group(struct task_struct *p)
+{
+#ifdef CONFIG_CPUSET_CFS_SHARES
+	return cpuset_task_group(p, task_group(p));
+#else
+	return task_group(p);
+#endif
+}
 
 static inline void __set_task_cpu(struct task_struct *p, unsigned int cpu)
 {

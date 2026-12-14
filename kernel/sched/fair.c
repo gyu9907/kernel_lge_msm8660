@@ -2490,14 +2490,14 @@ static int wake_affine(struct sched_domain *sd, struct task_struct *p, int sync)
 	 * of the current CPU:
 	 */
 	if (sync) {
-		tg = task_group(current);
+		tg = fair_task_group(current);
 		weight = current->se.load.weight;
 
 		this_load += effective_load(tg, this_cpu, -weight, -weight);
 		load += effective_load(tg, prev_cpu, 0, -weight);
 	}
 
-	tg = task_group(p);
+	tg = fair_task_group(p);
 	weight = p->se.load.weight;
 
 	/*
@@ -3195,7 +3195,7 @@ static int move_one_task(struct lb_env *env)
 	struct task_struct *p, *n;
 
 	list_for_each_entry_safe(p, n, &env->src_rq->cfs_tasks, se.group_node) {
-		if (throttled_lb_pair(task_group(p), env->src_rq->cpu, env->dst_cpu))
+		if (throttled_lb_pair(fair_task_group(p), env->src_rq->cpu, env->dst_cpu))
 			continue;
 
 		if (!can_migrate_task(p, env))
@@ -3249,7 +3249,7 @@ static int move_tasks(struct lb_env *env)
 			break;
 		}
 
-		if (throttled_lb_pair(task_group(p), env->src_cpu, env->dst_cpu))
+		if (throttled_lb_pair(fair_task_group(p), env->src_cpu, env->dst_cpu))
 			goto next;
 
 		load = task_h_load(p);

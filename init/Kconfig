@@ -730,6 +730,14 @@ config FAIR_GROUP_SCHED
 	depends on CGROUP_SCHED
 	default CGROUP_SCHED
 
+config CPUSET_CFS_SHARES
+	bool "Allow a cpuset to group fair tasks by weight"
+	depends on CPUSETS && FAIR_GROUP_SCHED
+	help
+	  Provide sched_shares on a first-level cpuset for Android systems
+	  that move tasks through cpusets but do not manage CPU groups.
+	  Full-width placement groups follow the root across CPU hotplug.
+
 config CFS_BANDWIDTH
 	bool "CPU bandwidth provisioning for FAIR_GROUP_SCHED"
 	depends on EXPERIMENTAL
