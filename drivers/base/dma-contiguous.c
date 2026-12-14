@@ -299,6 +299,26 @@ err:
 	return base;
 }
 
+/*
+ * A private highmem area can contain pinned userspace pages. Avoid
+ * migrating a whole display buffer just to discover one such page.
+ * The refcount and flags can race. Use them only to choose candidates
+ * in a first pass, never to decide that a range is safe or unavailable.
+ */
+static unsigned long cma_busy_hint(unsigned long pfn, unsigned long count)
+{
+	unsigned long i;
+
+	for (i = 0; i < count; i++) {
+		struct page *page = pfn_to_page(pfn + i);
+
+		if (atomic_read(&page->_count) &&
+		    (!PageLRU(page) || PageUnevictable(page)))
+			return i + 1;
+	}
+	return 0;
+}
+
 /**
  * dma_alloc_from_contiguous() - allocate pages from contiguous area
  * @dev:   Pointer to device for which the allocation is performed.
@@ -315,6 +335,7 @@ struct page *dma_alloc_from_contiguous(struct device *dev, int count,
 {
 	unsigned long mask, pfn, pageno, start = 0;
 	struct cma *cma = dev_get_cma_area(dev);
+	bool check_busy, skipped = false;
 	int ret;
 
 	if (!cma || !cma->count)
@@ -326,9 +347,11 @@ struct page *dma_alloc_from_contiguous(struct device *dev, int count,
 	pr_debug("%s(cma %p, count %d, align %d)\n", __func__, (void *)cma,
 		 count, align);
 
-	if (!count)
+	if (count <= 0 || count > cma->count)
 		return NULL;
 
+	check_busy = cma != dma_contiguous_default_area &&
+		     PageHighMem(pfn_to_page(cma->base_pfn));
 	mask = (1 << align) - 1;
 
 	mutex_lock(&cma_mutex);
@@ -337,11 +360,26 @@ struct page *dma_alloc_from_contiguous(struct device *dev, int count,
 		pageno = bitmap_find_next_zero_area(cma->bitmap, cma->count,
 						    start, count, mask);
 		if (pageno >= cma->count) {
+			if (check_busy && skipped) {
+				/* Retry all candidates without speculative checks. */
+				check_busy = false;
+				start = 0;
+				continue;
+			}
 			ret = -ENOMEM;
 			goto error;
 		}
 
 		pfn = cma->base_pfn + pageno;
+		if (check_busy) {
+			unsigned long skip = cma_busy_hint(pfn, count);
+
+			if (skip) {
+				start = pageno + skip;
+				skipped = true;
+				continue;
+			}
+		}
 		ret = alloc_contig_range(pfn, pfn + count, MIGRATE_CMA);
 		if (ret == 0) {
 			bitmap_set(cma->bitmap, pageno, count);
@@ -351,8 +389,17 @@ struct page *dma_alloc_from_contiguous(struct device *dev, int count,
 		}
 		pr_debug("%s(): memory range at %p is busy, retrying\n",
 			 __func__, pfn_to_page(pfn));
-		/* try again with a bit different memory target */
-		start = pageno + mask + 1;
+		/*
+		 * Overlapping frame-sized windows frequently hit the
+		 * same pinned page. Try disjoint runs before revisiting
+		 * the gaps at the caller's original alignment.
+		 */
+		if (check_busy && count > mask + 1) {
+			start = pageno + count;
+			skipped = true;
+		} else {
+			start = pageno + mask + 1;
+		}
 	}
 
 	mutex_unlock(&cma_mutex);
