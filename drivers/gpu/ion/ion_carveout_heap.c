@@ -18,6 +18,11 @@
 
 #include <linux/err.h>
 #include <linux/genalloc.h>
+#include <linux/dma-contiguous.h>
+#include <linux/device.h>
+#include <linux/highmem.h>
+#include <linux/workqueue.h>
+#include <asm/sizes.h>
 #include <linux/io.h>
 #include <linux/ion.h>
 #include <linux/mm.h>
@@ -35,6 +40,15 @@
 struct ion_carveout_heap {
 	struct ion_heap heap;
 	struct gen_pool *pool;
+	struct device *cma_dev;
+	atomic_long_t cma_bytes;
+#ifdef CONFIG_CMA
+	struct delayed_work expire;
+	struct mutex spare_lock;
+	struct page *spare[6];
+	unsigned int nr_spare;
+	unsigned long frame_size;
+#endif
 	ion_phys_addr_t base;
 	unsigned long allocated_bytes;
 	unsigned long total_size;
@@ -45,14 +59,127 @@ struct ion_carveout_heap {
 	unsigned int has_outer_cache;
 };
 
+/* CMA pages are ordinary RAM. Never ioremap them as device memory. */
+static void *ion_cma_vmap(ion_phys_addr_t addr, size_t size, bool cached)
+{
+	unsigned int i, count = size >> PAGE_SHIFT;
+	struct page **pages;
+	void *ptr;
+
+	pages = kmalloc_array(count, sizeof(*pages), GFP_KERNEL);
+	if (!pages)
+		return NULL;
+	for (i = 0; i < count; i++)
+		pages[i] = pfn_to_page(__phys_to_pfn(addr) + i);
+	ptr = vmap(pages, count, VM_MAP, cached ? PAGE_KERNEL :
+		   pgprot_writecombine(PAGE_KERNEL));
+	kfree(pages);
+	return ptr;
+}
+
+#ifdef CONFIG_CMA
+/*
+ * A layer transition can release two triple-buffered surfaces and
+ * immediately need them again. Keep at most those frames for one short
+ * interval. Never extend the deadline on a subsequent free. No migration
+ * or release under spare_lock, as CMA can enter reclaim.
+ */
+static void ion_cma_expire(struct work_struct *work)
+{
+	struct ion_carveout_heap *co = container_of(to_delayed_work(work),
+			struct ion_carveout_heap, expire);
+	struct page *pages[ARRAY_SIZE(co->spare)];
+	unsigned int n;
+
+	mutex_lock(&co->spare_lock);
+	n = co->nr_spare;
+	memcpy(pages, co->spare, n * sizeof(*pages));
+	co->nr_spare = 0;
+	mutex_unlock(&co->spare_lock);
+	while (n)
+		dma_release_from_contiguous(co->cma_dev, pages[--n],
+					    co->frame_size >> PAGE_SHIFT);
+}
+
+static bool ion_cma_recycle(struct ion_carveout_heap *co,
+			    struct page *page, unsigned long size)
+{
+	bool saved = false;
+
+	if (size != co->frame_size || !size)
+		return false;
+
+	mutex_lock(&co->spare_lock);
+	if (co->nr_spare < ARRAY_SIZE(co->spare)) {
+		co->spare[co->nr_spare++] = page;
+		schedule_delayed_work(&co->expire, msecs_to_jiffies(500));
+		saved = true;
+	}
+	mutex_unlock(&co->spare_lock);
+	return saved;
+}
+
+static ion_phys_addr_t ion_cma_alloc(struct ion_carveout_heap *co,
+				     unsigned long size, unsigned long align)
+{
+	struct page *pages = NULL;
+	unsigned long i, count = size >> PAGE_SHIFT;
+	ion_phys_addr_t phys;
+
+	if (!count || size > co->total_size ||
+	    align > (PAGE_SIZE << CONFIG_CMA_ALIGNMENT))
+		return ION_CARVEOUT_ALLOCATE_FAIL;
+	if (atomic_long_add_return(size, &co->cma_bytes) > co->total_size)
+		goto fail;
+
+	/*
+	 * On -EBUSY CMA advances by one alignment unit. Avoid scanning
+	 * almost identical multi-MiB display ranges one page at a time.
+	 */
+	if (size >= SZ_1M)
+		align = max_t(unsigned long, align, SZ_256K);
+	if (size == co->frame_size && align == SZ_256K) {
+		mutex_lock(&co->spare_lock);
+		if (co->nr_spare)
+			pages = co->spare[--co->nr_spare];
+		mutex_unlock(&co->spare_lock);
+	}
+	if (!pages)
+		pages = dma_alloc_from_contiguous(co->cma_dev, count,
+				align > PAGE_SIZE ? get_order(align) : 0);
+	if (!pages)
+		goto fail;
+	phys = page_to_phys(pages);
+	/* Clear previous Linux contents before exporting a DMA buffer. */
+	for (i = 0; i < count; i++) {
+		void *vaddr = kmap_atomic(pages + i);
+
+		memset(vaddr, 0, PAGE_SIZE);
+		dmac_flush_range(vaddr, vaddr + PAGE_SIZE);
+		kunmap_atomic(vaddr);
+	}
+	outer_flush_range(phys, phys + size);
+	return phys;
+
+fail:
+	atomic_long_sub(size, &co->cma_bytes);
+	return ION_CARVEOUT_ALLOCATE_FAIL;
+}
+#endif
+
 ion_phys_addr_t ion_carveout_allocate(struct ion_heap *heap,
 				      unsigned long size,
 				      unsigned long align)
 {
 	struct ion_carveout_heap *carveout_heap =
 		container_of(heap, struct ion_carveout_heap, heap);
-	unsigned long offset = gen_pool_alloc_aligned(carveout_heap->pool,
-							size, ilog2(align));
+	unsigned long offset;
+
+#ifdef CONFIG_CMA
+	if (carveout_heap->cma_dev)
+		return ion_cma_alloc(carveout_heap, size, align);
+#endif
+	offset = gen_pool_alloc_aligned(carveout_heap->pool, size, ilog2(align));
 
 	if (!offset) {
 		if ((carveout_heap->total_size -
@@ -78,6 +205,18 @@ void ion_carveout_free(struct ion_heap *heap, ion_phys_addr_t addr,
 
 	if (addr == ION_CARVEOUT_ALLOCATE_FAIL)
 		return;
+#ifdef CONFIG_CMA
+	if (carveout_heap->cma_dev) {
+		struct page *page = pfn_to_page(__phys_to_pfn(addr));
+
+		if (!ion_cma_recycle(carveout_heap, page, size) &&
+		    WARN_ON(!dma_release_from_contiguous(carveout_heap->cma_dev,
+						    page, size >> PAGE_SHIFT)))
+			return;
+		atomic_long_sub(size, &carveout_heap->cma_bytes);
+		return;
+	}
+#endif
 	gen_pool_free(carveout_heap->pool, addr, size);
 	carveout_heap->allocated_bytes -= size;
 }
@@ -147,7 +286,7 @@ static int ion_carveout_request_region(struct ion_carveout_heap *carveout_heap)
 	int ret_value = 0;
 	if (atomic_inc_return(&carveout_heap->map_count) == 1) {
 		if (carveout_heap->request_region) {
-			ret_value = carveout_heap->request_region(
+			ret_value = (carveout_heap->request_region)(
 						carveout_heap->bus_id);
 			if (ret_value) {
 				pr_err("Unable to request SMI region");
@@ -163,7 +302,7 @@ static int ion_carveout_release_region(struct ion_carveout_heap *carveout_heap)
 	int ret_value = 0;
 	if (atomic_dec_and_test(&carveout_heap->map_count)) {
 		if (carveout_heap->release_region) {
-			ret_value = carveout_heap->release_region(
+			ret_value = (carveout_heap->release_region)(
 						carveout_heap->bus_id);
 			if (ret_value)
 				pr_err("Unable to release SMI region");
@@ -182,7 +321,10 @@ void *ion_carveout_heap_map_kernel(struct ion_heap *heap,
 	if (ion_carveout_request_region(carveout_heap))
 		return NULL;
 
-	if (ION_IS_CACHED(buffer->flags))
+	if (carveout_heap->cma_dev)
+		ret_value = ion_cma_vmap(buffer->priv_phys, buffer->size,
+					 ION_IS_CACHED(buffer->flags));
+	else if (ION_IS_CACHED(buffer->flags))
 		ret_value = ioremap_cached(buffer->priv_phys, buffer->size);
 	else
 		ret_value = ioremap(buffer->priv_phys, buffer->size);
@@ -198,7 +340,10 @@ void ion_carveout_heap_unmap_kernel(struct ion_heap *heap,
 	struct ion_carveout_heap *carveout_heap =
 		container_of(heap, struct ion_carveout_heap, heap);
 
-	__arm_iounmap(buffer->vaddr);
+	if (carveout_heap->cma_dev)
+		vunmap(buffer->vaddr);
+	else
+		__arm_iounmap(buffer->vaddr);
 	buffer->vaddr = NULL;
 
 	ion_carveout_release_region(carveout_heap);
@@ -248,6 +393,10 @@ int ion_carveout_cache_ops(struct ion_heap *heap, struct ion_buffer *buffer,
 	void *ptr = NULL;
 	ion_phys_addr_t buff_phys = buffer->priv_phys;
 
+	if (!vaddr && cmd != ION_IOC_CLEAN_CACHES && cmd != ION_IOC_INV_CACHES &&
+	    cmd != ION_IOC_CLEAN_INV_CACHES)
+		return -EINVAL;
+
 	if (!vaddr) {
 		/*
 		 * Split the vmalloc space into smaller regions in
@@ -259,7 +408,10 @@ int ion_carveout_cache_ops(struct ion_heap *heap, struct ion_buffer *buffer,
 		for (i = 0; i < total_size; i += size_to_vmap) {
 			size_to_vmap = min(size_to_vmap, total_size - i);
 			for (j = 0; j < 10 && size_to_vmap; ++j) {
-				ptr = ioremap(buff_phys, size_to_vmap);
+				if (carveout_heap->cma_dev)
+					ptr = ion_cma_vmap(buff_phys, size_to_vmap, true);
+				else
+					ptr = ioremap(buff_phys, size_to_vmap);
 				if (ptr) {
 					switch (cmd) {
 					case ION_IOC_CLEAN_CACHES:
@@ -287,13 +439,18 @@ int ion_carveout_cache_ops(struct ion_heap *heap, struct ion_buffer *buffer,
 					break;
 				} else {
 					size_to_vmap >>= 1;
+					if (carveout_heap->cma_dev)
+						size_to_vmap &= PAGE_MASK;
 				}
 			}
 			if (!ptr) {
 				pr_err("Couldn't io-remap the memory\n");
 				return -EINVAL;
 			}
-			iounmap(ptr);
+			if (carveout_heap->cma_dev)
+				vunmap(ptr);
+			else
+				iounmap(ptr);
 		}
 	} else {
 		switch (cmd) {
@@ -328,6 +485,8 @@ static int ion_carveout_print_debug(struct ion_heap *heap, struct seq_file *s,
 		container_of(heap, struct ion_carveout_heap, heap);
 
 	seq_printf(s, "total bytes currently allocated: %lx\n",
+		carveout_heap->cma_dev ?
+		atomic_long_read(&carveout_heap->cma_bytes) :
 		carveout_heap->allocated_bytes);
 	seq_printf(s, "total heap size: %lx\n", carveout_heap->total_size);
 
@@ -348,7 +507,7 @@ static int ion_carveout_print_debug(struct ion_heap *heap, struct seq_file *s,
 					rb_entry(n, struct mem_map_data, node);
 			const char *client_name = "(null)";
 
-			if (last_end < data->addr) {
+			if (!carveout_heap->cma_dev && last_end < data->addr) {
 				seq_printf(s, "%16.s %14lx %14lx %14lu (%lx)\n",
 					   "FREE", last_end, data->addr-1,
 					   data->addr-last_end,
@@ -364,7 +523,7 @@ static int ion_carveout_print_debug(struct ion_heap *heap, struct seq_file *s,
 				   data->size, data->size);
 			last_end = data->addr_end+1;
 		}
-		if (last_end < end) {
+		if (!carveout_heap->cma_dev && last_end < end) {
 			seq_printf(s, "%16.s %14lx %14lx %14lu (%lx)\n", "FREE",
 				last_end, end-1, end-last_end, end-last_end);
 		}
@@ -500,6 +659,24 @@ struct ion_heap *ion_carveout_heap_create(struct ion_platform_heap *heap_data)
 	if (!carveout_heap)
 		return ERR_PTR(-ENOMEM);
 
+#ifdef CONFIG_CMA
+	if (heap_data->extra_data) {
+		struct ion_co_heap_pdata *pdata = heap_data->extra_data;
+
+		if (pdata->cma_dev) {
+			if (!pdata->cma_dev->cma_area || heap_data->base) {
+				kfree(carveout_heap);
+				return ERR_PTR(-EINVAL);
+			}
+			carveout_heap->cma_dev = pdata->cma_dev;
+			if (heap_data->id == ION_SF_HEAP_ID)
+				carveout_heap->frame_size = pdata->cma_frame_size;
+			mutex_init(&carveout_heap->spare_lock);
+			INIT_DELAYED_WORK(&carveout_heap->expire, ion_cma_expire);
+			goto setup;
+		}
+	}
+#endif
 	carveout_heap->pool = gen_pool_create(12, -1);
 	if (!carveout_heap->pool) {
 		kfree(carveout_heap);
@@ -513,6 +690,9 @@ struct ion_heap *ion_carveout_heap_create(struct ion_platform_heap *heap_data)
 		kfree(carveout_heap);
 		return ERR_PTR(-EINVAL);
 	}
+#ifdef CONFIG_CMA
+setup:
+#endif
 	carveout_heap->heap.ops = &carveout_heap_ops;
 	carveout_heap->heap.type = ION_HEAP_TYPE_CARVEOUT;
 	carveout_heap->allocated_bytes = 0;
@@ -540,7 +720,14 @@ void ion_carveout_heap_destroy(struct ion_heap *heap)
 	struct ion_carveout_heap *carveout_heap =
 	     container_of(heap, struct  ion_carveout_heap, heap);
 
-	gen_pool_destroy(carveout_heap->pool);
+#ifdef CONFIG_CMA
+	if (carveout_heap->cma_dev) {
+		cancel_delayed_work_sync(&carveout_heap->expire);
+		ion_cma_expire(&carveout_heap->expire.work);
+	}
+#endif
+	if (carveout_heap->pool)
+		gen_pool_destroy(carveout_heap->pool);
 	kfree(carveout_heap);
 	carveout_heap = NULL;
 }

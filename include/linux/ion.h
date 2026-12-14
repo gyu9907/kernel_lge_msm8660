@@ -244,6 +244,8 @@ struct ion_co_heap_pdata {
 	int (*request_region)(void *);
 	int (*release_region)(void *);
 	void *(*setup_region)(void);
+	struct device *cma_dev; /* optional private CMA area */
+	unsigned long cma_frame_size;
 };
 
 /**

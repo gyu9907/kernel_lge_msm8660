@@ -199,9 +199,14 @@ static void msm_ion_allocate(struct ion_platform_heap *heap)
 		unsigned int align = 0;
 		switch (heap->type) {
 		case ION_HEAP_TYPE_CARVEOUT:
-			align =
-			((struct ion_co_heap_pdata *) heap->extra_data)->align;
+		{
+			struct ion_co_heap_pdata *co = heap->extra_data;
+
+			if (co->cma_dev)
+				return;
+			align = co->align;
 			break;
+		}
 		case ION_HEAP_TYPE_CP:
 		{
 			struct ion_cp_heap_pdata *data =
@@ -408,7 +413,12 @@ static int msm_ion_probe(struct platform_device *pdev)
 			heaps[i] = 0;
 			continue;
 		} else {
-			if (heap_data->size)
+			if (heap_data->type == ION_HEAP_TYPE_CARVEOUT &&
+			    heap_data->extra_data &&
+			    ((struct ion_co_heap_pdata *)heap_data->extra_data)->cma_dev)
+				pr_info("ION heap %s using CMA, limit %x\n",
+					heap_data->name, heap_data->size);
+			else if (heap_data->size)
 				pr_info("ION heap %s created at %lx "
 					"with size %x\n", heap_data->name,
 							  heap_data->base,
