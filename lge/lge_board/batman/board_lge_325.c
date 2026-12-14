@@ -32,6 +32,7 @@
 #include <linux/regulator/msm-gpio-regulator.h>
 #include <linux/regulator/pmic8901-regulator.h>
 #include <linux/bootmem.h>
+#include <linux/dma-contiguous.h>
 #include <linux/msm_adc.h>
 #include <linux/m_adcproc.h>
 #include <linux/mfd/marimba.h>
@@ -1625,7 +1626,12 @@ unsigned char hdmi_is_primary;
 #endif
 
 #if 1 /*                                                        */
+#ifdef BATMAN_ION_CMA
+/* Keep a separate pool for PM state and legacy contiguous users. */
+#define MSM_PMEM_KERNEL_EBI1_SIZE	(3 * SZ_1M)
+#else
 #define MSM_PMEM_KERNEL_EBI1_SIZE	0x600000
+#endif
 #define MSM_PMEM_ADSP_SIZE			0x2000000
 #define MSM_PMEM_AUDIO_SIZE			0x4CF000
 
@@ -3744,7 +3750,14 @@ static struct ion_co_heap_pdata mm_fw_co_ion_pdata = {
 
 static struct ion_co_heap_pdata co_ion_pdata = {
 	.adjacent_mem_id = INVALID_HEAP_ID,
+#ifdef BATMAN_ION_CMA
+	/* No early EBI allocation. SF, audio and QSECOM share this area. */
+	.cma_dev = &ion_dev.dev,
+	/* Six frames fit in the CMA headroom above all live heap limits. */
+	.cma_frame_size = 768 * 1024 * 4,
+#else
 	.align = PAGE_SIZE,
+#endif
 };
 #endif
 
@@ -3996,7 +4009,9 @@ static void __init reserve_ion_memory(void)	/*                                  
 #endif
 
 #if 1 /*                                                        */
+#ifndef BATMAN_ION_CMA
 	msm8x60_reserve_table[MEMTYPE_EBI1].size += msm_ion_sf_size;
+#endif
 	msm8x60_reserve_table[MEMTYPE_SMI].size += MSM_ION_MM_FW_SIZE;
 	msm8x60_reserve_table[MEMTYPE_SMI].size += MSM_ION_MM_SIZE;
 	msm8x60_reserve_table[MEMTYPE_SMI].size += MSM_ION_MFC_SIZE;
@@ -4006,8 +4021,8 @@ static void __init reserve_ion_memory(void)	/*                                  
 	msm8x60_reserve_table[MEMTYPE_EBI1].size += MSM_ION_CAMERA_SIZE;
 #endif
 	msm8x60_reserve_table[MEMTYPE_EBI1].size += MSM_ION_WB_SIZE;
+#ifndef BATMAN_ION_CMA
 	msm8x60_reserve_table[MEMTYPE_EBI1].size += MSM_ION_AUDIO_SIZE;
-#if 1 /*                                                      */
 	msm8x60_reserve_table[MEMTYPE_EBI1].size += MSM_ION_QSECOM_SIZE;
 #endif
 #endif
@@ -4156,6 +4171,13 @@ static void __init msm8x60_reserve(void)
 	msm8x60_set_display_params(prim_panel_name, ext_panel_name);
 	reserve_info = &msm8x60_reserve_info;
 	msm_reserve();
+#ifdef BATMAN_ION_CMA
+	/* Prefer highmem. Leave space for alignment and pinned pages. */
+	if (dma_declare_contiguous(&ion_dev.dev, msm_ion_sf_size +
+				   MSM_ION_AUDIO_SIZE + MSM_ION_QSECOM_SIZE +
+				   SZ_16M, 0, ~0UL))
+		panic("Cannot reserve Batman ION CMA area");
+#endif
 }
 
 
@@ -8104,7 +8126,9 @@ static void __init msm8x60_lge_325_init(void)
 
 static void __init msm8x60_lge_325_init_early(void)
 {
+#ifndef BATMAN_ION_CMA
 	msm8x60_allocate_memory_regions();
+#endif
 }
 
 MACHINE_START(LGE_325_BOARD, "LGE LGE BOARD MSM8X60")

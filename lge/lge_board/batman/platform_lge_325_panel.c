@@ -28,6 +28,7 @@
 #include <linux/regulator/consumer.h>
 #include <linux/regulator/machine.h>
 #include <linux/bootmem.h>
+#include <linux/dma-contiguous.h>
 #include <asm/io.h>
 #include <mach/msm_memtypes.h>
 #include <mach/board.h>
@@ -71,8 +72,13 @@
 #ifdef CONFIG_FB_MSM_HDMI_MSM_PANEL
 //#define MSM_FB_EXT_BUF_SIZE  (1920 * 1080 * 2 * 1) /* 2 bpp x 1 page */
 //                               
+#if defined(BATMAN_ION_CMA) && defined(CONFIG_LGE_MHL_SII9244)
+/* hdmi_msm_init registers a two-page 720p fb1 on the SII9244. */
+#define MSM_FB_EXT_BUF_SIZE (PAGE_ALIGN(1280 * 720 * 4) * 2)
+#else
 #define MSM_FB_EXT_BUF_SIZE  \
                 (roundup((1920 * 1080 * 4), 4096) * 2) /* 4 bpp x 2 page */
+#endif
 #elif defined(CONFIG_FB_MSM_TVOUT)
 //#define MSM_FB_EXT_BUF_SIZE  (720 * 576 * 2 * 2) /* 2 bpp x 2 pages */
 //                               
@@ -394,13 +400,25 @@ void __init msm8x60_allocate_memory_regions(void)
 {
 	void *addr;
 	unsigned long size;
+#ifdef BATMAN_ION_CMA
+	struct page *pages;
+#endif
 
 	if (hdmi_is_primary)
 		size = roundup((1920 * 1088 * 4 * 2), 4096);
 	else
 		size = MSM_FB_SIZE;
 
+#ifdef BATMAN_ION_CMA
+	/* msm_fb and KGSL require a permanent lowmem linear mapping. */
+	pages = dma_alloc_from_contiguous(NULL, size >> PAGE_SHIFT, 0);
+	if (!pages || PageHighMem(pages))
+		panic("Cannot allocate Batman framebuffer");
+	addr = page_address(pages);
+	memset(addr, 0, size);
+#else
 	addr = alloc_bootmem_align(size, 0x1000);
+#endif
 	msm_fb_resources[0].start = __pa(addr);
 	msm_fb_resources[0].end = msm_fb_resources[0].start + size - 1;
 	pr_info("allocating %lu bytes at %p (%lx physical) for fb\n",
@@ -453,6 +471,10 @@ static struct platform_device *panel_devices[] __initdata = {
 };
 
 void __init msm_panel_init(void){
+#ifdef BATMAN_ION_CMA
+	/* CMA areas become available at core_initcall time. */
+	msm8x60_allocate_memory_regions();
+#endif
 	platform_add_devices(panel_devices, ARRAY_SIZE(panel_devices));
 }
 //                                                  

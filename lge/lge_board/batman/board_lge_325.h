@@ -23,6 +23,11 @@
 #define __BOARD_LGE_325_H__
 #include <mach/msm_memtypes.h>
 
+#if defined(CONFIG_MACH_LGE_325_BOARD_LGU) && defined(CONFIG_CMA) && \
+	defined(CONFIG_MSM_MULTIMEDIA_USE_ION)
+#define BATMAN_ION_CMA
+#endif
+
 void __init i2c_register_backlight_info(void);
 void __init msm8x60_allocate_memory_regions(void);
 void __init msm8x60_set_display_params(char *prim_panel, char *ext_panel);
