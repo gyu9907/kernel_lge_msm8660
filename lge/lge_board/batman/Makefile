@@ -6,6 +6,9 @@ EXTRA_CFLAGS += -Ilge/include
 
 obj-$(CONFIG_MACH_LGE_325_BOARD)	+= board_lge_325.o
 obj-$(CONFIG_MACH_LGE_325_BOARD_LGU) += batman_hwaddrs.o
+ifeq ($(CONFIG_MACH_LGE_325_BOARD_LGU),y)
+obj-$(CONFIG_CLEANCACHE) += batman_smi_cache.o
+endif
 obj-$(CONFIG_MACH_LGE_325_BOARD)	+= platform_lge_325_bt.o
 obj-$(CONFIG_MACH_LGE_325_BOARD)	+= platform_lge_325_camera.o
 obj-$(CONFIG_MACH_LGE_325_BOARD)	+= platform_lge_325_input.o

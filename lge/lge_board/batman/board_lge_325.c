@@ -1834,6 +1834,9 @@ static struct platform_device android_pmem_audio_device = {
 static struct msm_bus_paths mem_smi_table[] = {
 	[0] = PMEM_BUS_WIDTH(0), /* Off */
 	[1] = PMEM_BUS_WIDTH(1), /* On */
+#ifdef BATMAN_SMI_CACHE
+	[2] = PMEM_BUS_WIDTH(2000000000), /* MDP HDMI primary peak */
+#endif
 };
 
 static struct msm_bus_scale_pdata smi_client_pdata = {
@@ -3716,6 +3719,9 @@ static struct platform_device *surf_devices[] __initdata = {
 static struct ion_cp_heap_pdata cp_mm_ion_pdata = {
 	.permission_type = IPT_TYPE_MM_CARVEOUT,
 	.align = PAGE_SIZE,
+#ifdef BATMAN_SMI_CACHE
+	.set_idle = batman_smi_idle,
+#endif
 	.request_region = request_smi_region,
 	.release_region = release_smi_region,
 	.setup_region = setup_smi_region,

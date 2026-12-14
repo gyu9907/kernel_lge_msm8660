@@ -26,6 +26,12 @@
 #if defined(CONFIG_MACH_LGE_325_BOARD_LGU) && defined(CONFIG_CMA) && \
 	defined(CONFIG_MSM_MULTIMEDIA_USE_ION)
 #define BATMAN_ION_CMA
+#if defined(CONFIG_CLEANCACHE) && defined(CONFIG_MSM_BUS_SCALING) && \
+	!defined(CONFIG_MSM_VIDC_CONTENT_PROTECTION)
+#define BATMAN_SMI_CACHE
+void batman_smi_idle(unsigned long base, unsigned long size, bool idle);
+void *setup_smi_region(void);
+#endif
 #endif
 
 void __init i2c_register_backlight_info(void);
