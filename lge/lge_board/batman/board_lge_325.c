@@ -1641,6 +1641,16 @@ unsigned char hdmi_is_primary;
 #define KERNEL_SMI_BASE				(MSM_SMI_BASE)
 #define KERNEL_SMI_SIZE				0x600000
 
+#if defined(BATMAN_ION_CMA) && defined(CONFIG_MSM_BUS_SCALING) && \
+	!defined(CONFIG_MSM_VIDC_CONTENT_PROTECTION)
+/*
+ * The ION VIDC path uses MM, MM_FW and MFC above KERNEL_SMI_SIZE.
+ * Give the old PMEM scratch range exclusively to MDP writeback.
+ * Keep all VIDC addresses and offsets relative to firmware unchanged.
+ */
+#define BATMAN_WB_IN_SMI
+#endif
+
 #define USER_SMI_BASE				(KERNEL_SMI_BASE + KERNEL_SMI_SIZE)
 #define USER_SMI_SIZE				(MSM_SMI_SIZE - KERNEL_SMI_SIZE)
 #define MSM_PMEM_SMIPOOL_SIZE		USER_SMI_SIZE
@@ -3735,6 +3745,11 @@ static struct ion_cp_heap_pdata cp_mfc_ion_pdata = {
 static struct ion_cp_heap_pdata cp_wb_ion_pdata = {
 	.permission_type = IPT_TYPE_MDP_WRITEBACK,
 	.align = PAGE_SIZE,
+#ifdef BATMAN_WB_IN_SMI
+	.request_region = request_smi_region,
+	.release_region = release_smi_region,
+	.setup_region = setup_smi_region,
+#endif
 };
 
 #if 1 /*                                                        */
@@ -3831,7 +3846,12 @@ static struct ion_platform_data ion_pdata = {
 			.type	= ION_HEAP_TYPE_CP,
 			.name	= ION_WB_HEAP_NAME,
 			.size	= MSM_ION_WB_SIZE,
+#ifdef BATMAN_WB_IN_SMI
+			.base	= KERNEL_SMI_BASE,
+			.memory_type = ION_SMI_TYPE,
+#else
 			.memory_type = ION_EBI_TYPE,
+#endif
 			.extra_data = (void *) &cp_wb_ion_pdata,
 		},
 		{
@@ -3949,12 +3969,14 @@ static struct memtype_reserve msm8x60_reserve_table[] __initdata = {
 	/* Kernel SMI memory pool should always precede the user space */
 	/* SMI memory pool, as the video core will use offset address */
 	/* from the Firmware base */
+#ifndef BATMAN_WB_IN_SMI
 	[MEMTYPE_SMI_KERNEL] = {
 		.start	=	KERNEL_SMI_BASE,
 		.limit	=	KERNEL_SMI_SIZE,
 		.size	=	KERNEL_SMI_SIZE,
 		.flags	=	MEMTYPE_FLAGS_FIXED,
 	},
+#endif
 	/* User space SMI memory pool for video core */
 	/* used for encoder, decoder input & output buffers  */
 	[MEMTYPE_SMI] = {
@@ -4020,7 +4042,11 @@ static void __init reserve_ion_memory(void)	/*                                  
 #else
 	msm8x60_reserve_table[MEMTYPE_EBI1].size += MSM_ION_CAMERA_SIZE;
 #endif
+#ifdef BATMAN_WB_IN_SMI
+	BUILD_BUG_ON(MSM_ION_WB_SIZE > KERNEL_SMI_SIZE);
+#else
 	msm8x60_reserve_table[MEMTYPE_EBI1].size += MSM_ION_WB_SIZE;
+#endif
 #ifndef BATMAN_ION_CMA
 	msm8x60_reserve_table[MEMTYPE_EBI1].size += MSM_ION_AUDIO_SIZE;
 	msm8x60_reserve_table[MEMTYPE_EBI1].size += MSM_ION_QSECOM_SIZE;
