@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Batman LGU: borrow an idle VIDC heap for discardable file pages.
+ * Batman LGU: borrow idle VIDC ranges for discardable file pages.
  * SMI is below PHYS_OFFSET and requires an explicit bus vote. It must
  * never contain the sole copy of a page or enter the buddy allocator.
  */
@@ -10,6 +10,7 @@
 #include <linux/io.h>
 #include <linux/jhash.h>
 #include <linux/reboot.h>
+#include <asm/sizes.h>
 #include <linux/suspend.h>
 #include <linux/vmalloc.h>
 #include <linux/workqueue.h>
@@ -34,10 +35,29 @@ static DEFINE_SPINLOCK(cache_lock);
 static atomic_t next_pool = ATOMIC_INIT(0);
 static unsigned long smi_base, smi_size;
 static unsigned int bus_id;
-static bool heap_idle, suspended, registered;
+static bool suspended, registered;
 static struct smi_tag *tags;
 static unsigned int slots;
-static void *window;
+/*
+ * Each mapping has a single owner. Count all overlapping ION buffers
+ * (and any whole-heap protection) so holes can be loaned independently.
+ * Keep the hash modulus fixed across transitions to preserve valid tags.
+ */
+#define SMI_SPAN SZ_2M
+#define SPAN_PAGES (SMI_SPAN >> PAGE_SHIFT)
+static struct smi_span {
+	void *addr;
+	unsigned int users;
+} spans[27];
+static unsigned int active;
+
+static void *smi_page(unsigned int slot)
+{
+	void *addr = spans[slot / SPAN_PAGES].addr;
+
+	return addr ? addr + ((slot % SPAN_PAGES) << PAGE_SHIFT) : NULL;
+}
+
 static u32 epochs[4096];
 static unsigned long last_access;
 static bool busy;
@@ -60,7 +80,7 @@ static void smi_bandwidth(struct work_struct *work)
 	bool boost;
 
 	mutex_lock(&owner_lock);
-	if (window) {
+	if (active) {
 		spin_lock_irq(&cache_lock);
 		boost = time_before(jiffies, last_access + HZ / 4);
 		busy = boost;
@@ -108,13 +128,16 @@ static void smi_put(int pool, struct cleancache_filekey key, pgoff_t index,
 	unsigned long flags;
 	struct smi_tag *tag;
 	u32 hash, slot;
-	void *src;
+	void *src, *dst;
 
 	spin_lock_irqsave(&cache_lock, flags);
-	if (!window)
+	if (!active)
 		goto out;
 	hash = smi_hash(pool, &key);
 	slot = (hash + index) % slots;
+	dst = smi_page(slot);
+	if (!dst)
+		goto out;
 	tag = &tags[slot];
 	tag->pool = 0;
 	if (!S_ISREG(page->mapping->host->i_mode) ||
@@ -124,7 +147,7 @@ static void smi_put(int pool, struct cleancache_filekey key, pgoff_t index,
 	smi_touch();
 	src = kmap_atomic(page);
 	tag->crc = crc32_le(~0U, src, PAGE_SIZE);
-	memcpy(window + (slot << PAGE_SHIFT), src, PAGE_SIZE);
+	memcpy(dst, src, PAGE_SIZE);
 	kunmap_atomic(src);
 	tag->written = true;
 	tag->key = key;
@@ -144,14 +167,16 @@ static int smi_get(int pool, struct cleancache_filekey key, pgoff_t index,
 	int ret = -1;
 
 	spin_lock_irqsave(&cache_lock, flags);
-	if (!window)
+	if (!active)
 		goto out;
 	tag = smi_find(pool, &key, index);
 	if (!tag)
 		goto out;
 	tag->pool = 0;
 	smi_touch();
-	src = window + ((tag - tags) << PAGE_SHIFT);
+	src = smi_page(tag - tags);
+	if (!src)
+		goto out;
 	if (crc32_le(~0U, src, PAGE_SIZE) != tag->crc)
 		goto out;
 	dst = kmap_atomic(page);
@@ -172,7 +197,7 @@ static void smi_invalidate_page(int pool, struct cleancache_filekey key,
 	struct smi_tag *tag;
 
 	spin_lock_irqsave(&cache_lock, flags);
-	if (window) {
+	if (active) {
 		tag = smi_find(pool, &key, index);
 		if (tag)
 			tag->pool = 0;
@@ -187,7 +212,7 @@ static void smi_invalidate_inode(int pool, struct cleancache_filekey key)
 
 	/* A hash collision only discards more pages. */
 	spin_lock_irqsave(&cache_lock, flags);
-	if (window && !++epochs[bucket]) {
+	if (active && !++epochs[bucket]) {
 		unsigned int i;
 
 		for (i = 0; i < slots; i++)
@@ -211,30 +236,38 @@ static struct cleancache_ops smi_ops = {
 	.invalidate_fs = smi_invalidate_fs,
 };
 
-/* Only the worker can start a loan. No clock or allocation in reclaim. */
+/* Only the worker maps new spans. No clocks or allocation in reclaim. */
 static void smi_start(struct work_struct *work)
 {
-	void *addr;
+	unsigned int i;
 
 	mutex_lock(&owner_lock);
-	if (!registered || !heap_idle || suspended || window)
+	if (!registered || suspended)
 		goto out;
-	slots = smi_size >> PAGE_SHIFT;
-	tags = vzalloc(slots * sizeof(*tags));
-	if (!tags)
-		goto out;
-	if (msm_bus_scale_client_update_request(bus_id, 1))
-		goto free_tags;
-	/* SMI is RAM, exclusively CPU-owned until smi_stop completes. */
-	addr = (void __force *)ioremap_cached(smi_base, smi_size);
-	if (!addr) {
-		msm_bus_scale_client_update_request(bus_id, 0);
-		goto free_tags;
+	if (!active) {
+		tags = vzalloc(slots * sizeof(*tags));
+		if (!tags)
+			goto out;
+		if (msm_bus_scale_client_update_request(bus_id, 1))
+			goto free_tags;
 	}
-	spin_lock_irq(&cache_lock);
-	window = addr;
-	spin_unlock_irq(&cache_lock);
-	goto out;
+	for (i = 0; i < ARRAY_SIZE(spans); i++) {
+		void *addr;
+
+		if (spans[i].users || spans[i].addr)
+			continue;
+		addr = (void __force *)ioremap_cached(smi_base + i * SMI_SPAN,
+						     SMI_SPAN);
+		if (!addr)
+			continue;
+		spin_lock_irq(&cache_lock);
+		spans[i].addr = addr;
+		active++;
+		spin_unlock_irq(&cache_lock);
+	}
+	if (active)
+		goto out;
+	msm_bus_scale_client_update_request(bus_id, 0);
 free_tags:
 	vfree(tags);
 	tags = NULL;
@@ -243,38 +276,55 @@ out:
 }
 static DECLARE_DELAYED_WORK(start_work, smi_start);
 
-/*
- * Called under owner_lock. Wait for in-flight copies, then scrub even
- * invalidated pages before another client can map this physical range.
- */
-static void smi_stop(void)
+/* Caller holds owner_lock. Detach each mapping before clearing its data. */
+static void smi_stop(unsigned int first, unsigned int end)
 {
-	unsigned int i;
-	void *addr;
+	unsigned int i, j;
+	bool raised = false;
 
-	spin_lock_irq(&cache_lock);
-	addr = window;
-	window = NULL;
-	busy = false;
-	spin_unlock_irq(&cache_lock);
-	if (!addr)
+	if (!active)
 		return;
-	cancel_delayed_work(&bandwidth_work);
-	msm_bus_scale_client_update_request(bus_id, 2);
-	for (i = 0; i < slots; i++) {
-		void *p = addr + (i << PAGE_SHIFT);
+	for (i = first; i < end; i++) {
+		struct smi_tag *tag = tags + i * SPAN_PAGES;
+		unsigned long base = smi_base + i * SMI_SPAN;
+		void *addr = spans[i].addr;
 
-		if (!tags[i].written)
+		if (!addr)
 			continue;
-		memset(p, 0, PAGE_SIZE);
-		dmac_flush_range(p, p + PAGE_SIZE);
-		if (!(i & 63))
-			cond_resched();
+		if (!raised) {
+			msm_bus_scale_client_update_request(bus_id, 2);
+			raised = true;
+		}
+		spin_lock_irq(&cache_lock);
+		spans[i].addr = NULL;
+		active--;
+		for (j = 0; j < SPAN_PAGES; j++)
+			tag[j].pool = 0;
+		spin_unlock_irq(&cache_lock);
+
+		for (j = 0; j < SPAN_PAGES; j++) {
+			void *p = addr + (j << PAGE_SHIFT);
+
+			if (!tag[j].written)
+				continue;
+			memset(p, 0, PAGE_SIZE);
+			dmac_flush_range(p, p + PAGE_SIZE);
+			tag[j].written = false;
+			if (!(j & 63))
+				cond_resched();
+		}
+		outer_flush_range(base, base + SMI_SPAN);
+		/* Finish CPU writes before the device can use this range. */
+		mb();
+		iounmap((void __iomem __force *)addr);
 	}
-	outer_flush_range(smi_base, smi_base + smi_size);
-	/* Complete CPU writes before turning off the SMI bus. */
-	mb();
-	iounmap((void __iomem __force *)addr);
+	if (active) {
+		if (raised)
+			schedule_delayed_work(&bandwidth_work, HZ / 4);
+		return;
+	}
+	cancel_delayed_work(&bandwidth_work);
+	busy = false;
 	msm_bus_scale_client_update_request(bus_id, 0);
 	vfree(tags);
 	tags = NULL;
@@ -282,17 +332,44 @@ static void smi_stop(void)
 
 void batman_smi_idle(unsigned long base, unsigned long size, bool idle)
 {
+	unsigned int i, first, end;
+	bool release = false;
+
 	mutex_lock(&owner_lock);
-	heap_idle = idle && base && size && IS_ALIGNED(base, PAGE_SIZE) &&
-		    IS_ALIGNED(size, PAGE_SIZE);
-	if (!heap_idle) {
-		smi_stop();
-	} else {
-		smi_base = base;
-		smi_size = size;
-		if (registered && !suspended)
-			schedule_delayed_work(&start_work, HZ);
+	/* ION announces the complete free heap at creation. */
+	if (!smi_size) {
+		if (idle && base && IS_ALIGNED(base, PAGE_SIZE) &&
+		    size == ARRAY_SIZE(spans) * SMI_SPAN) {
+			smi_base = base;
+			smi_size = size;
+			slots = size >> PAGE_SHIFT;
+		}
+		goto out;
 	}
+	if (WARN_ON(!size || base < smi_base || size > smi_size ||
+		    base - smi_base > smi_size - size))
+		goto disable;
+	first = (base - smi_base) / SMI_SPAN;
+	end = DIV_ROUND_UP(base - smi_base + size, SMI_SPAN);
+	for (i = first; i < end; i++) {
+		if (!idle) {
+			spans[i].users++;
+		} else {
+			if (WARN_ON(!spans[i].users))
+				goto disable;
+			if (!--spans[i].users)
+				release = true;
+		}
+	}
+	if (!idle)
+		smi_stop(first, end);
+	else if (release && registered && !suspended)
+		schedule_delayed_work(&start_work, HZ);
+	goto out;
+disable:
+	registered = false;
+	smi_stop(0, ARRAY_SIZE(spans));
+out:
 	mutex_unlock(&owner_lock);
 }
 
@@ -304,14 +381,13 @@ static int smi_pm(struct notifier_block *nb, unsigned long event, void *unused)
 	case PM_HIBERNATION_PREPARE:
 	case PM_RESTORE_PREPARE:
 		suspended = true;
-		smi_stop();
+		smi_stop(0, ARRAY_SIZE(spans));
 		break;
 	case PM_POST_SUSPEND:
 	case PM_POST_HIBERNATION:
 	case PM_POST_RESTORE:
 		suspended = false;
-		if (heap_idle)
-			schedule_delayed_work(&start_work, HZ);
+		schedule_delayed_work(&start_work, HZ);
 		break;
 	}
 	mutex_unlock(&owner_lock);
@@ -327,7 +403,7 @@ static int smi_reboot(struct notifier_block *nb, unsigned long event, void *data
 {
 	mutex_lock(&owner_lock);
 	registered = false;
-	smi_stop();
+	smi_stop(0, ARRAY_SIZE(spans));
 	mutex_unlock(&owner_lock);
 	return NOTIFY_DONE;
 }
@@ -343,12 +419,14 @@ static struct notifier_block smi_reboot_nb = {
 static int __init smi_clear_heap(void)
 {
 	void __iomem *p;
+	unsigned int i;
 	int ret;
 
 	mutex_lock(&owner_lock);
 	ret = -EBUSY;
-	if (!heap_idle)
-		goto out;
+	for (i = 0; i < ARRAY_SIZE(spans); i++)
+		if (spans[i].users)
+			goto out;
 	ret = msm_bus_scale_client_update_request(bus_id, 2);
 	if (ret)
 		goto out;
@@ -390,8 +468,7 @@ static int __init smi_cache_init(void)
 	cleancache_register_ops(&smi_ops);
 	mutex_lock(&owner_lock);
 	registered = true;
-	if (heap_idle)
-		schedule_delayed_work(&start_work, HZ);
+	schedule_delayed_work(&start_work, HZ);
 	mutex_unlock(&owner_lock);
 
 	return 0;

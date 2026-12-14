@@ -125,11 +125,10 @@ static unsigned long ion_cp_get_total_kmap_count(
 	return cp_heap->kmap_cached_count + cp_heap->kmap_uncached_count;
 }
 
-/* Called with the heap mutex held or during creation/destruction. */
+/* Reserve the entire range for protection, including any busy spans. */
 static void ion_cp_set_idle(struct ion_cp_heap *cp, bool idle)
 {
-	if (cp->set_idle && !cp->allocated_bytes &&
-	    cp->heap_protected == HEAP_NOT_PROTECTED)
+	if (cp->set_idle)
 		cp->set_idle(cp->base, cp->total_size, idle);
 }
 
@@ -255,7 +254,6 @@ ion_phys_addr_t ion_cp_allocate(struct ion_heap *heap,
 		}
 	}
 
-	ion_cp_set_idle(cp_heap, false);
 	cp_heap->allocated_bytes += size;
 	mutex_unlock(&cp_heap->lock);
 
@@ -265,7 +263,6 @@ ion_phys_addr_t ion_cp_allocate(struct ion_heap *heap,
 	if (!offset) {
 		mutex_lock(&cp_heap->lock);
 		cp_heap->allocated_bytes -= size;
-		ion_cp_set_idle(cp_heap, true);
 		if ((cp_heap->total_size -
 		     cp_heap->allocated_bytes) >= size)
 			pr_debug("%s: heap %s has enough memory (%lx) but"
@@ -286,6 +283,11 @@ ion_phys_addr_t ion_cp_allocate(struct ion_heap *heap,
 		return ION_CP_ALLOCATE_FAIL;
 	}
 
+	/* The pool now owns this exact range. Revoke any loan before the
+	 * address is visible to the caller, even for fragmented heaps.
+	 */
+	if (cp_heap->set_idle)
+		cp_heap->set_idle(offset, size, false);
 	return offset;
 }
 
@@ -320,6 +322,8 @@ void ion_cp_free(struct ion_heap *heap, ion_phys_addr_t addr,
 
 	if (addr == ION_CP_ALLOCATE_FAIL)
 		return;
+	if (cp_heap->set_idle)
+		cp_heap->set_idle(addr, size, true);
 	gen_pool_free(cp_heap->pool, addr, size);
 
 	mutex_lock(&cp_heap->lock);
@@ -350,7 +354,6 @@ void ion_cp_free(struct ion_heap *heap, ion_phys_addr_t addr,
 			cp_heap->iommu_iova[i] = 0;
 			cp_heap->iommu_partition[i] = 0;
 		}
-		ion_cp_set_idle(cp_heap, true);
 	}
 	mutex_unlock(&cp_heap->lock);
 }
